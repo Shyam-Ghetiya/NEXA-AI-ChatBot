@@ -261,7 +261,9 @@ function App() {
         }
     };
 
-    // ─── Streaming ───
+    // ─── Streaming with typewriter effect ───
+    // Groq is so fast that all tokens often arrive in a single ~20ms burst.
+    // We buffer them and reveal gradually so the user sees a smooth token-by-token feel.
     const sendMessage = async (text) => {
         // Add user message
         const newMsg = { role: 'user', content: text };
@@ -273,7 +275,7 @@ function App() {
                 message: text,
                 thread_id: currentThreadId || ""
             };
-            
+
             const res = await fetch(`${API_BASE}/stream_chat`, {
                 method: 'POST',
                 headers: getAuthHeaders(),
@@ -289,67 +291,92 @@ function App() {
 
             const reader = res.body.getReader();
             const decoder = new TextDecoder("utf-8");
-            
-            let fullText = "";
+
+            let fullText = "";          // target text (everything received so far)
+            let displayedText = "";     // what's currently shown to the user
             let buffer = "";
             let isFirstLoad = !currentThreadId;
+            let streamDone = false;
+            let typewriterRunning = false;
 
             // Add placeholder AI message
             setMessages(prev => [...prev, { role: 'ai', content: '', isStatus: false }]);
 
-            while (true) {
-                const { value, done } = await reader.read();
-                if (done) break;
-                
-                buffer += decoder.decode(value, {stream: true});
-                let lines = buffer.split('\n');
-                buffer = lines.pop();
-                
-                for (let line of lines) {
-                    if (!line.trim()) continue;
-                    try {
-                        let data = JSON.parse(line);
-                        if (data.type === 'thread_id') {
-                            setCurrentThreadId(data.value);
-                            if (isFirstLoad) setTimeout(loadHistory, 2500);
-                        } else if (data.type === 'status') {
-                            setMessages(prev => {
-                                const newArr = [...prev];
-                                newArr[newArr.length - 1] = { role: 'ai', content: data.value, isStatus: true };
-                                return newArr;
-                            });
-                        } else if (data.type === 'chunk') {
-                            fullText += data.value;
-                            setMessages(prev => {
-                                const newArr = [...prev];
-                                newArr[newArr.length - 1] = { role: 'ai', content: fullText, isStatus: false };
-                                return newArr;
-                            });
-                        } else if (data.type === 'error') {
-                            fullText += "\n\n[Connection Interrupted!]";
-                            setMessages(prev => {
-                                const newArr = [...prev];
-                                newArr[newArr.length - 1] = { role: 'ai', content: fullText, isStatus: false };
-                                return newArr;
-                            });
-                        }
-                    } catch(e) { }
-                }
-            }
-            
-            // Process remaining buffer
-            if (buffer.trim()) {
-                try {
-                    let data = JSON.parse(buffer);
-                    if (data.type === 'chunk') {
-                        fullText += data.value;
+            // Typewriter loop: gradually reveals chars from fullText -> displayedText.
+            // ~3 chars per frame at 60fps = ~180 chars/sec, feels natural like ChatGPT.
+            const runTypewriter = () => {
+                if (typewriterRunning) return;
+                typewriterRunning = true;
+                const tick = () => {
+                    if (displayedText.length < fullText.length) {
+                        const charsLeft = fullText.length - displayedText.length;
+                        // Speed up if we have a big backlog so we don't lag too far behind
+                        const step = charsLeft > 200 ? 6 : charsLeft > 80 ? 4 : 3;
+                        displayedText = fullText.slice(0, displayedText.length + step);
+                        const snapshot = displayedText;
                         setMessages(prev => {
                             const newArr = [...prev];
-                            newArr[newArr.length - 1] = { role: 'ai', content: fullText, isStatus: false };
+                            newArr[newArr.length - 1] = { role: 'ai', content: snapshot, isStatus: false };
+                            return newArr;
+                        });
+                        requestAnimationFrame(tick);
+                    } else if (!streamDone) {
+                        // Caught up but stream still open - wait briefly for more chunks
+                        setTimeout(tick, 30);
+                    } else {
+                        typewriterRunning = false;
+                    }
+                };
+                requestAnimationFrame(tick);
+            };
+
+            const handleData = (data) => {
+                if (data.type === 'thread_id') {
+                    setCurrentThreadId(data.value);
+                    if (isFirstLoad) setTimeout(loadHistory, 2500);
+                } else if (data.type === 'status') {
+                    // Status only shown while no chunks have arrived yet
+                    if (!fullText) {
+                        setMessages(prev => {
+                            const newArr = [...prev];
+                            newArr[newArr.length - 1] = { role: 'ai', content: data.value, isStatus: true };
                             return newArr;
                         });
                     }
-                } catch(e) { }
+                } else if (data.type === 'chunk') {
+                    fullText += data.value;
+                    runTypewriter();
+                } else if (data.type === 'error') {
+                    fullText += "\n\n[Connection Interrupted!]";
+                    runTypewriter();
+                }
+            };
+
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+
+                buffer += decoder.decode(value, { stream: true });
+                let lines = buffer.split('\n');
+                buffer = lines.pop();
+
+                for (let line of lines) {
+                    if (!line.trim()) continue;
+                    try { handleData(JSON.parse(line)); } catch (e) { }
+                }
+            }
+
+            // Process any remaining buffer
+            if (buffer.trim()) {
+                try { handleData(JSON.parse(buffer)); } catch (e) { }
+            }
+
+            // Signal the typewriter that no more chunks are coming
+            streamDone = true;
+
+            // Wait for typewriter to finish revealing everything before returning
+            while (displayedText.length < fullText.length) {
+                await new Promise(r => setTimeout(r, 30));
             }
 
         } catch (err) {

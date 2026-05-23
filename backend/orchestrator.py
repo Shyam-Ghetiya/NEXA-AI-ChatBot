@@ -18,8 +18,10 @@ class ChatState(MessagesState):
     summary: str
 
 def should_summarize(state: ChatState):
-    """Return next node based on message count to prevent token overflow."""
-    if len(state["messages"]) > 6:
+    """Return next node based on message count to prevent token overflow.
+    Threshold raised to 12 so summarization (an extra LLM call) runs less often.
+    """
+    if len(state["messages"]) > 12:
         return "summarize"
     return "chat"
 
@@ -62,23 +64,22 @@ async def build_graph(user_id: int = None):
                 "content": f"Conversation summary:\n{summary}"
             })
         
-        # System instructions for smart routing
+        # System instructions for smart routing - kept terse to reduce token cost / TTFT
         current_time = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         messages.append({
             "role": "system",
             "content": (
-                f"You are a helpful, production-ready AI Assistant. "
-                f"Today is {current_time}. "
-                "You must route the user's query intelligently.\n"
-                "1. If they ask about policies or documents (and no PDF MCP is active), use the rag_tool.\n"
-                "2. If they ask about expenses, use your Expense Tracker Server tools.\n"
-                "3. If they ask about factual information, current events, or internet queries, prefer the tavily_search_tool for accurate AI-optimized search, or use web_search_tool as a backup. CRITICAL: For any time-sensitive queries, events happening 'today', or real-time statistics, you MUST explicitly include the exact current date in your search query to ensure absolute accuracy.\n"
-                "4. If a PDF Document Server is connected and user asks about their uploaded PDF/document, use search_pdf.\n"
-                "5. If a MySQL Database Server is connected and user asks about database/table data, first use list_mysql_tables or describe_mysql_table to understand the schema, then use execute_mysql_query with a SELECT statement.\n"
-                "6. If a MongoDB Database Server is connected and user asks about database/collection data, first use list_mongodb_collections, then use query_mongodb with proper collection name and filter.\n"
-                "7. For ANY OTHER general question or greeting, YOU MUST USE the normal_chat_tool. "
-                "Do not attempt to answer directly if it doesn't fit the categories above, always delegate to normal_chat_tool.\n"
-                "CRITICAL: Do not mention or repeat the underlying 'Conversation summary' back to the user. Just respond naturally to their latest message."
+                f"You are a helpful AI Assistant. Today is {current_time}. "
+                "Route the user's query to the right tool:\n"
+                "- policies/documents (no PDF MCP active): rag_tool\n"
+                "- expenses: Expense Tracker Server tools\n"
+                "- facts/current events/internet: prefer tavily_search_tool (fallback: web_search_tool). "
+                "For time-sensitive queries, include the explicit current date in the search query.\n"
+                "- uploaded PDF (PDF MCP active): search_pdf\n"
+                "- MySQL data: list_mysql_tables or describe_mysql_table first, then execute_mysql_query (SELECT only)\n"
+                "- MongoDB data: list_mongodb_collections first, then query_mongodb\n"
+                "- anything else (greetings, general chat): normal_chat_tool. Never answer directly.\n"
+                "Never repeat the 'Conversation summary' back to the user."
             )
         })
         messages.extend(state["messages"])

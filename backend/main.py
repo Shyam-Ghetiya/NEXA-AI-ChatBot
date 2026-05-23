@@ -3,6 +3,8 @@ import uvicorn
 import json
 import os
 import shutil
+from dotenv import load_dotenv
+load_dotenv()
 from fastapi import FastAPI, HTTPException, UploadFile, File, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -240,6 +242,19 @@ async def stream_chat_endpoint(request: Request):
 
     DELIM = chr(10)
 
+    # Friendly status text per tool so the user sees what's actually happening
+    TOOL_STATUS = {
+        "tavily_search_tool": "Searching the web for the latest info...",
+        "web_search_tool": "Searching the web...",
+        "rag_tool": "Searching your documents...",
+        "search_pdf": "Reading your PDF...",
+        "execute_mysql_query": "Querying MySQL...",
+        "list_mysql_tables": "Inspecting MySQL schema...",
+        "describe_mysql_table": "Inspecting MySQL schema...",
+        "query_mongodb": "Querying MongoDB...",
+        "list_mongodb_collections": "Inspecting MongoDB collections...",
+    }
+
     async def event_generator():
         yield json.dumps({"type": "thread_id", "value": thread_id}) + DELIM
 
@@ -247,11 +262,26 @@ async def stream_chat_endpoint(request: Request):
         for attempt in range(max_retries):
             try:
                 last_node = ""
+                announced_tool = None
+                saw_normal_chat = False
                 async for msg, metadata in user_graph.astream({"messages": [HumanMessage(content=message)]}, stream_mode="messages", config=config):
                     node = metadata.get("langgraph_node", "")
 
-                    # Send a keepalive status when entering tool execution
-                    if node == "tools" and last_node != "tools":
+                    # Detect tool name from AIMessage tool_calls before tool node runs
+                    tool_calls = getattr(msg, "tool_calls", None)
+                    if node == "chat" and tool_calls:
+                        for tc in tool_calls:
+                            tname = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+                            if tname == "normal_chat_tool":
+                                saw_normal_chat = True
+                                continue
+                            if tname and tname != announced_tool:
+                                announced_tool = tname
+                                status_text = TOOL_STATUS.get(tname, f"Running {tname}...")
+                                yield json.dumps({"type": "status", "value": status_text}) + DELIM
+
+                    # Fallback generic status when entering tool execution (skip for normal chat)
+                    if node == "tools" and last_node != "tools" and not announced_tool and not saw_normal_chat:
                         yield json.dumps({"type": "status", "value": "Searching data sources..."}) + DELIM
 
                     # Only stream text content from the chat node (final LLM response)
